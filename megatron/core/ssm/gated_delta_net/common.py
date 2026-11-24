@@ -30,6 +30,7 @@ from megatron.core.ssm.mamba_context_parallel import (
 )
 from megatron.core.ssm.utils import _split_tensor_factory
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
+from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
@@ -39,7 +40,12 @@ from megatron.core.transformer.utils import (
     make_sharded_tensors_for_checkpoint,
     sharded_state_dict_default,
 )
-from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
+
+if HAVE_GTP:
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_param
+else:
+    is_gtp_param = None
 
 try:
     from fla.modules.convolution import causal_conv1d
@@ -660,17 +666,12 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
         # At this point the TP sharding is correctly defined for each tensor, but some of the
         # tensors must be additionally split into separate parts
-        in_proj_dim_local_tp = self.in_proj_dim // self.tp_size
-        assert sharded_state_dict[f"{prefix}in_proj.weight"].data.size(0) == in_proj_dim_local_tp, (
-            in_proj_dim_local_tp,
+        sharded_state_dict[f"{prefix}in_proj.weight"] = _split_in_proj_weight_for_checkpoint(
             sharded_state_dict[f"{prefix}in_proj.weight"],
-        )
-
-        sharded_state_dict[f"{prefix}in_proj.weight"] = _split_tensor_factory(
-            sharded_state_dict[f"{prefix}in_proj.weight"],
+            self.in_proj.weight,
             list(self.in_proj_split_sections),
-            self.in_proj_split_names,
-            0,
+            list(self.in_proj_split_names),
+            tp_group,
         )
 
         conv_layer_name_list = ["conv1d.weight"]
@@ -1053,3 +1054,39 @@ def a2a_hp_to_cp(
         norm_out = tensor_a2a_hp2cp(norm_out, seq_dim=0, head_dim=-1, cp_group=cp_group)
 
     return norm_out
+
+
+def _split_in_proj_weight_for_checkpoint(
+    in_proj_sh_ten, in_proj_weight, split_sections: list[int], split_names: list[str], tp_group
+):
+    """Split the checkpoint entry of ``in_proj.weight`` into its named sections.
+
+    ``split_sections`` are the section sizes local to one TP rank. Without GTP the entry holds
+    the whole TP-local weight and is split as is. Under GTP the entry holds one contiguous slice
+    of the TP-local rows (zero-padded at the tail), whose boundaries do not line up with the
+    section boundaries: each rank then saves the parts of the sections its own rows cover, so the
+    checkpoint has the keys and global shapes of a non-GTP run and loads in either layout.
+    """
+    is_gtp = (
+        HAVE_GTP
+        and getattr(in_proj_weight, "gtp_remat_size", 1) > 1
+        and is_gtp_param(in_proj_weight)
+    )
+    if not is_gtp:
+        assert in_proj_sh_ten.data.size(0) == sum(split_sections), (
+            sum(split_sections),
+            in_proj_sh_ten,
+        )
+        return _split_tensor_factory(in_proj_sh_ten, split_sections, split_names, 0)
+
+    # Shared with the gated delta product mixer, which stores its in_proj the same way.
+    from megatron.core.ssm.gated_delta_product import _gtp_split_tensor_factory
+
+    return _gtp_split_tensor_factory(
+        in_proj_sh_ten,
+        split_sections,
+        split_names,
+        gtp_remat_rank=torch.distributed.get_rank(in_proj_weight.group),
+        tp_rank=get_pg_rank(tp_group),
+        tp_size=get_pg_size(tp_group),
+    )
