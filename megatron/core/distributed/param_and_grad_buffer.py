@@ -1884,7 +1884,8 @@ def partition_buckets(
     2. If force_single_bucket_group is False, when there is no fp8 buffer in the input buffers,
        let each bucket group have only one bucket.
     3. If force_single_bucket_group is False, when using fp8 params, merge all non-fp8 buckets
-       into the last fp8 bucket group.
+       into the last fp8 bucket group. Without the distributed optimizer, only those with the
+       fp8 buckets' gradient dtype are merged; the others get bucket groups of their own.
        - Since the non-fp8 parameters (typically the biases of various layers) are relatively
          small, they are likely to be grouped into a single non-fp8 bucket.
        - The fp8 buckets start from the end of the model, i.e., the first bucket corresponds to
@@ -2022,8 +2023,24 @@ def partition_buckets(
                             )
 
                     continue  # Skip the default bucket group creation below
-                else:
+                elif buffer.ddp_config.use_distributed_optimizer:
                     group_buckets = [bucket] + non_fp8_buckets
+                else:
+                    # One coalesced all-reduce per group needs one gradient dtype: non-fp8
+                    # buckets with another gradient dtype get groups of their own.
+                    group_buckets = [bucket]
+                    for non_fp8_bucket in non_fp8_buckets:
+                        if non_fp8_bucket.grad_data.dtype == bucket.grad_data.dtype:
+                            group_buckets.append(non_fp8_bucket)
+                        else:
+                            bucket_groups.append(
+                                _ParamAndGradBucketGroup(
+                                    [non_fp8_bucket],
+                                    buffer.ddp_config,
+                                    buffer.data_parallel_group,
+                                    buffer.data_parallel_world_size,
+                                )
+                            )
             else:
                 # The first N-1 bucket groups.
                 group_buckets = [bucket]
