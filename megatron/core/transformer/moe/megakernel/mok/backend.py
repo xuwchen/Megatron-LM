@@ -86,7 +86,10 @@ class MoKMegakernel(MegakernelBackend):
         # (gate scale, == dev situ_glu_beta1) and activation_func_tanh_clamp_scale_linear
         # (linear scale, == dev situ_glu_beta2); the betas feed the megakernel's fused SiTU-GLU.
         self.situ_beta = (
-            (config.activation_func_tanh_clamp_scale, config.activation_func_tanh_clamp_scale_linear)
+            (
+                config.activation_func_tanh_clamp_scale,
+                config.activation_func_tanh_clamp_scale_linear,
+            )
             if config.activation_func_tanh_clamp_scale is not None
             else None
         )

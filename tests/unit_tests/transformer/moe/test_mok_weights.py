@@ -96,11 +96,7 @@ def test_shared_execution_is_independent_of_activation_and_preserves_native_prec
             {"tensor_model_parallel_size": 4, "sequence_parallel": True},
         ):
             config = _mok_transformer_config(
-                fp8="hybrid",
-                fp8_recipe="mxfp8",
-                fp8_param=True,
-                **act_overrides,
-                **overrides,
+                fp8="hybrid", fp8_recipe="mxfp8", fp8_param=True, **act_overrides, **overrides
             )
             assert not megakernel_fuses_shared_expert(config)
             assert prepare_megakernel_shared_expert_config(config) is config
