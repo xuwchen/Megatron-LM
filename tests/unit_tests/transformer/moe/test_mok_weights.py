@@ -166,3 +166,61 @@ def test_mok_accepts_per_layer_cuda_graph_outside_moe(cuda_graph_impl):
     )
 
     assert config.cuda_graph_modules == cuda_graph_modules
+
+
+def test_gathered_weight_view_cache_converts_scales_once_per_invalidation():
+    """Scales are converted on the first consume after invalidate(), into the same tensors."""
+    cache = weights.GatheredWeightViewCache()
+    conversions = []
+    tables = []
+
+    def convert(scale, out=None):
+        conversions.append(out is not None)
+        if out is None:
+            return scale.clone()
+        out.copy_(scale)
+        return out
+
+    def make_table(items):
+        tables.append([id(item) for item in items])
+        return len(tables)
+
+    logical = [torch.full((4,), 1, dtype=torch.uint8), torch.full((4,), 2, dtype=torch.uint8)]
+    first, first_table = cache.scales("rowwise", logical, convert, make_table)
+    again, again_table = cache.scales("rowwise", logical, convert, make_table)
+    assert conversions == [False, False]
+    assert again is first and again_table == first_table and len(tables) == 1
+
+    # A second layout has its own tensors and table.
+    column, column_table = cache.scales("columnwise", logical, convert, make_table)
+    assert column is not first and column_table != first_table and len(conversions) == 4
+
+    cache.invalidate()
+    updated = [torch.full((4,), 7, dtype=torch.uint8), torch.full((4,), 9, dtype=torch.uint8)]
+    refreshed, refreshed_table = cache.scales("rowwise", updated, convert, make_table)
+    # Same tensors (the table stays valid), new content, converted in place.
+    assert refreshed is first and refreshed_table == first_table and len(tables) == 2
+    assert conversions[4:] == [True, True]
+    assert [int(scale[0]) for scale in refreshed] == [7, 9]
+    # The other layout is stale until its own next consume.
+    assert [int(scale[0]) for scale in column] == [1, 2]
+    cache.scales("columnwise", updated, convert, make_table)
+    assert [int(scale[0]) for scale in column] == [7, 9]
+
+
+def test_gathered_weight_view_cache_rebuilds_payload_table_on_new_addresses():
+    """The payload descriptor table is reused while the payload addresses are unchanged."""
+    cache = weights.GatheredWeightViewCache()
+    built = []
+
+    def make_table(payloads):
+        built.append(len(payloads))
+        return len(built)
+
+    payloads = [torch.zeros(8), torch.zeros(8)]
+    assert cache.payload_table("rowwise", payloads, make_table) == 1
+    assert cache.payload_table("rowwise", [payloads[0].view(8), payloads[1]], make_table) == 1
+    assert cache.payload_table("rowwise", [torch.zeros(8), payloads[1]], make_table) == 2
+    # Layouts do not share a table.
+    assert cache.payload_table("columnwise", payloads, make_table) == 3
+    assert built == [2, 2, 2]

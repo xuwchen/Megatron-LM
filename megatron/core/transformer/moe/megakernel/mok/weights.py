@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 import warnings
 from typing import TYPE_CHECKING
@@ -408,5 +409,191 @@ def _native_split_weight_view(
         transposed_storage_table=column_storage_table,
         transposed_scale_storage_table=ops.make_routed_scale_storage_table(column_scale_tensors),
         transposed_scale_tensors=tuple(column_scale_tensors),
+        native_columnwise=True,
+    )
+
+
+class GatheredWeightViewCache:
+    """What MOK's views of one group of all-gathered GTP expert matrices keep between consumes.
+
+    A GTP gather returns new weight objects on every consume, but within one optimizer
+    iteration their content does not change. Kept here per quantized layout (rowwise for a
+    forward consume, columnwise for a backward consume):
+
+    * the scales converted to MOK's layout with their descriptor table: converted on the first
+      consume after :meth:`invalidate` into the tensors of the previous conversion, so the
+      table stays valid. This is the lifecycle of the native path's cached views (once per
+      optimizer iteration);
+    * the payload descriptor table, reused for as long as the gather returns its payloads at
+      the same addresses.
+    """
+
+    def __init__(self):
+        self._scales = {}
+        self._scale_tables = {}
+        self._scales_current = set()
+        self._payload_tables = {}
+
+    def invalidate(self):
+        """The weights changed: convert the scales again on the next consume of each layout."""
+        self._scales_current.clear()
+
+    def payload_table(self, layout, payloads, make_table):
+        """The descriptor table of ``payloads``, rebuilt only when an address changed."""
+        fingerprint = tuple(
+            (payload.data_ptr(), payload.dtype, tuple(payload.shape)) for payload in payloads
+        )
+        cached = self._payload_tables.get(layout)
+        if cached is None or cached[0] != fingerprint:
+            cached = (fingerprint, make_table(payloads))
+            self._payload_tables[layout] = cached
+        return cached[1]
+
+    def scales(self, layout, logical_scales, convert, make_table):
+        """The converted scales of ``logical_scales`` and their descriptor table."""
+        cached = self._scales.get(layout)
+        if cached is None or len(cached) != len(logical_scales):
+            cached = tuple(convert(scale) for scale in logical_scales)
+            self._scales[layout] = cached
+            self._scale_tables[layout] = make_table(list(cached))
+        elif layout not in self._scales_current:
+            for scale, out in zip(logical_scales, cached, strict=True):
+                convert(scale, out=out)
+        self._scales_current.add(layout)
+        return cached, self._scale_tables[layout]
+
+
+def _gathered_mxfp8_parts(weights, *, rows: int, columns: int, columnwise: bool, name: str, cache):
+    """Payloads and tcgen05-layout scales of all-gathered MXFP8 expert weights.
+
+    A GTP gather materializes one quantized layout per direction: rowwise for a forward
+    consume, columnwise for a backward consume. The payloads stay views of the gather buffers;
+    only the scale bytes are copied into MOK's layout. ``cache`` keeps that copy and the
+    descriptor tables between consumes (see :class:`GatheredWeightViewCache`).
+
+    Returns ``(payloads, scales, payload_table, scale_table)``.
+    """
+    from mok import ops
+
+    data_attr = "columnwise_data" if columnwise else "rowwise_data"
+    scale_attr = "_columnwise_scale_inv" if columnwise else "_rowwise_scale_inv"
+    scale_shape = (rows // 32, columns) if columnwise else (rows, columns // 32)
+    layout = "columnwise" if columnwise else "rowwise"
+    payloads = []
+    logical_scales = []
+    for expert, weight in enumerate(weights):
+        payload = _parameter_storage_attr(weight, data_attr)
+        scale = _parameter_storage_attr(weight, scale_attr)
+        if payload is None or scale is None:
+            raise RuntimeError(
+                f"MOK MXFP8 {name} expert {expert}: the gathered GTP weight has no {layout} "
+                f"MXFP8 storage (type {type(weight).__name__}). MOK needs natively quantized "
+                "GTP expert shards (fp8_param_gather)."
+            )
+        payloads.append(
+            _storage_view(
+                payload,
+                (rows, columns),
+                dtype=torch.float8_e4m3fn,
+                name=f"gathered MXFP8 {layout} {name}",
+            )
+        )
+        if tuple(scale.shape) != scale_shape:
+            raise RuntimeError(
+                f"MOK gathered MXFP8 {layout} scale shape mismatch for {name} expert {expert}: "
+                f"got {tuple(scale.shape)}, expected {scale_shape}"
+            )
+        logical_scales.append(scale)
+
+    def convert(scale, out=None):
+        if columnwise:
+            # MOK dgrad views [M, K] as [K, M], so its logical scale shape is [K, M/32].
+            return _swizzle_mxfp8_scale(
+                scale.transpose(-2, -1).unsqueeze(0), rows=columns, columns=rows, out=out
+            )
+        return _swizzle_mxfp8_scale(scale.unsqueeze(0), rows=rows, columns=columns, out=out)
+
+    scales, scale_table = cache.scales(
+        layout, logical_scales, convert, ops.make_routed_scale_storage_table
+    )
+    payload_table = cache.payload_table(
+        layout, payloads, ops.make_routed_weight_storage_table_mxfp8
+    )
+    return payloads, scales, payload_table, scale_table
+
+
+def _gathered_bf16_view(weights, *, rows: int, columns: int, name: str, cache, layout: str):
+    """MOK's view over all-gathered BF16 expert weights (one layout serves both directions)."""
+    from mok import functional, ops
+
+    payloads = [
+        _storage_view(weight, (rows, columns), dtype=torch.bfloat16, name=f"gathered BF16 {name}")
+        for weight in weights
+    ]
+    table = cache.payload_table(layout, payloads, ops.make_routed_weight_storage_table_bf16)
+    return functional.SplitRoutedWeight(data=payloads[0], storage_table=table)
+
+
+def gathered_forward_weight_view(
+    weights, *, rows: int, columns: int, use_mxfp8: bool, name: str, cache
+):
+    """Build the MOK forward view over the all-gathered weights of GTP-sharded experts.
+
+    ``weights`` is what the group leader's ``materialize_group_for_forward()`` returned, one
+    full matrix per local expert. The payloads are views of the gather buffers, so the caller
+    keeps ``weights`` alive for as long as the view is used. ``cache`` is the group's
+    :class:`GatheredWeightViewCache`.
+    """
+    from mok import functional
+
+    weights = list(weights)
+    if not weights:
+        raise RuntimeError("MOK gathered routed weight list must not be empty")
+    if not use_mxfp8:
+        return _gathered_bf16_view(
+            weights, rows=rows, columns=columns, name=name, cache=cache, layout="bf16_forward"
+        )
+
+    payloads, scales, payload_table, scale_table = _gathered_mxfp8_parts(
+        weights, rows=rows, columns=columns, columnwise=False, name=name, cache=cache
+    )
+    return functional.SplitRoutedWeight(
+        data=payloads[0],
+        storage_table=payload_table,
+        scale=scales[0],
+        scale_storage_table=scale_table,
+        scale_tensors=tuple(scales),
+        native_columnwise=True,
+    )
+
+
+def gathered_backward_weight_view(
+    forward_view, weights, *, rows: int, columns: int, use_mxfp8: bool, name: str, cache
+):
+    """Build the MOK backward view over the weights a GTP backward gather returned.
+
+    BF16 has one layout, so the backward gather replaces the forward view. For MXFP8 the
+    backward gather holds the columnwise layout MOK's dgrad reads; the rowwise fields are taken
+    from ``forward_view`` (MOK reads the rowwise FC1 weights in backward only when it replays
+    macrobatches after the first).
+    """
+    weights = list(weights)
+    if not weights:
+        raise RuntimeError("MOK gathered routed weight list must not be empty")
+    if not use_mxfp8:
+        return _gathered_bf16_view(
+            weights, rows=rows, columns=columns, name=name, cache=cache, layout="bf16_backward"
+        )
+
+    payloads, scales, payload_table, scale_table = _gathered_mxfp8_parts(
+        weights, rows=rows, columns=columns, columnwise=True, name=name, cache=cache
+    )
+    return dataclasses.replace(
+        forward_view,
+        transposed_data=payloads[0],
+        transposed_scale=scales[0],
+        transposed_storage_table=payload_table,
+        transposed_scale_storage_table=scale_table,
+        transposed_scale_tensors=tuple(scales),
         native_columnwise=True,
     )
