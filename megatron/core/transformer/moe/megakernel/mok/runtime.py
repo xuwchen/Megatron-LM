@@ -88,7 +88,12 @@ class _MoKAutograd(torch.autograd.Function):
         schedule = functional.build_schedule(
             workspace, module.mok_config, top_experts, num_local_experts=module.num_local_experts
         )
-        fc1_weight_view, fc2_weight_view = module.quantized_routed_weights()
+        gathered_weights = None
+        if module.gtp_sharded_routed_weights:
+            # GTP-sharded experts: all-gather the full matrices for this consume.
+            fc1_weight_view, fc2_weight_view, gathered_weights = module.gtp_forward_weight_views()
+        else:
+            fc1_weight_view, fc2_weight_view = module.quantized_routed_weights()
         if module.use_mxfp8_weights and module.native_single_grouped_weights:
             # Single-weight MXFP8 forward consumes only rowwise data and scale.
             fc1_forward = fc1_weight_view[:2]
@@ -127,6 +132,8 @@ class _MoKAutograd(torch.autograd.Function):
         ctx.schedule = schedule
         ctx.forward_context = forward_context
         ctx.routed_weight_views = (fc1_weight_view, fc2_weight_view)
+        # The views of GTP-sharded experts point into gather buffers; keep those referenced.
+        ctx.gathered_weights = gathered_weights
         ctx.save_for_backward(
             x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2
         )
@@ -141,7 +148,20 @@ class _MoKAutograd(torch.autograd.Function):
         num_routed_parameters = len(ctx.module.autograd_routed_parameters)
         shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
         fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
-        if ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
+        gtp_wgrads = None
+        gathered_weights = None
+        if ctx.module.gtp_sharded_routed_weights:
+            # Columnwise weights come from GTP's backward gather; the weight gradients go to
+            # GTP's full-shape scratch buffers and are reduce-scattered after the kernel.
+            (
+                backward_fc1,
+                backward_fc2,
+                main_grads,
+                main_grad_storage_tables,
+                gtp_wgrads,
+                gathered_weights,
+            ) = ctx.module.gtp_backward_arguments(fc1_weight_view, fc2_weight_view)
+        elif ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
             # FC1 backward may need rowwise weights for recompute and columnwise weights for
             # dgrad, while FC2 only needs columnwise weights for dgrad.
             backward_fc1 = fc1_weight_view
@@ -152,7 +172,8 @@ class _MoKAutograd(torch.autograd.Function):
         shared_gate, shared_up, routed_gate, routed_up = _gate_up_weight_arguments(
             shared_fc1, backward_fc1, ctx.module.intermediate_size
         )
-        main_grads, main_grad_storage_tables = ctx.module.main_grad_arguments()
+        if gtp_wgrads is None:
+            main_grads, main_grad_storage_tables = ctx.module.main_grad_arguments()
         main_grads, main_grad_storage_tables = _gate_up_main_grad_arguments(
             main_grads, main_grad_storage_tables, ctx.module.intermediate_size
         )
@@ -183,7 +204,11 @@ class _MoKAutograd(torch.autograd.Function):
             **gate_kwargs,
         )
 
-        routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
+        if gtp_wgrads is not None:
+            routed_parameter_grads = ctx.module.gtp_finalize_weight_gradients(gtp_wgrads)
+            del gathered_weights
+        else:
+            routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
         d_shared_fc1 = (
             _finish_weight_gradient(ctx.module.shared_fc1_weight)
             if shared_fc1 is not None
@@ -205,6 +230,7 @@ class _MoKAutograd(torch.autograd.Function):
         ctx.schedule = None
         ctx.forward_context = None
         ctx.routed_weight_views = None
+        ctx.gathered_weights = None
         return (
             None,
             d_x,

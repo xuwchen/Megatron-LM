@@ -20,8 +20,11 @@ from megatron.core.transformer.moe.megakernel.factory import split_megakernel_ba
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
 from megatron.core.transformer.moe.megakernel.mok.weights import (
+    GatheredWeightViewCache,
     _native_single_grouped_weight_view,
     _native_split_weight_view,
+    gathered_backward_weight_view,
+    gathered_forward_weight_view,
 )
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     finish_weight_gradient as _finish_weight_gradient,
@@ -128,6 +131,45 @@ class MoKMegakernel(MegakernelBackend):
                 "MOK routed weight layout does not match config.moe_single_grouped_weight"
             )
 
+        # GTP-sharded routed experts (expert GTP weight shards): every rank stores one shard of
+        # each expert matrix. The native parameters are then not what MOK computes with: the
+        # full matrices are all-gathered for each forward and backward consume, and the weight
+        # gradients are reduce-scattered into the shards' main_grad. MOK goes through the same
+        # DistributedWeight protocol TransformerEngine's GroupedLinear uses.
+        self.gtp_sharded_routed_weights = False
+        if not self.native_single_grouped_weights:
+            from megatron.core.tensor_parallel import gtp_api
+
+            routed_weights = [fc1.get_parameter("weight0"), fc2.get_parameter("weight0")]
+            sharded = [gtp_api.HAVE_GTP and gtp_api.is_gtp_param(w) for w in routed_weights]
+            if sharded[0] != sharded[1]:
+                raise ValueError(
+                    "MOK requires routed FC1 and FC2 to be both GTP-sharded or neither"
+                )
+            self.gtp_sharded_routed_weights = bool(sharded[0])
+        elif getattr(fc1.weight, "is_distributed_weight", False):
+            raise ValueError("MOK does not support GTP-sharded single-grouped routed weights")
+        if self.gtp_sharded_routed_weights:
+            if shared_experts is not None:
+                # The GTP path hands MOK the routed gradient buffers only.
+                raise ValueError(
+                    "MOK with GTP-sharded routed experts does not support shared experts "
+                    "fused into the megakernel"
+                )
+            whole_moe_recompute = config.recompute_granularity == "selective" and "moe" in (
+                config.recompute_modules or []
+            )
+            if not whole_moe_recompute:
+                # MOK's backward replays macrobatches after the first with the rowwise FC1
+                # weights. A GTP backward gather holds the columnwise layout only; the rowwise
+                # gather of the forward pass is still intact in backward only when that forward
+                # is the recompute that runs right before it.
+                raise ValueError(
+                    "MOK with GTP-sharded routed experts requires whole-MoE activation "
+                    "recompute (recompute_granularity='selective' with 'moe' in "
+                    "recompute_modules)"
+                )
+
         if self.native_single_grouped_weights:
             # Register aliases of the same Parameter objects so DDP's MOK forward
             # pre-hook waits for their overlap-param-gather buckets. named_parameters
@@ -171,6 +213,11 @@ class MoKMegakernel(MegakernelBackend):
         # once per optimizer iteration while retaining graph-captured addresses.
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        # GTP-sharded experts: what the views of the all-gathered FC1 and FC2 matrices keep
+        # between consumes (converted MXFP8 scales, descriptor tables), and the descriptor
+        # tables of GTP's gradient buffers.
+        self._gtp_view_caches = (GatheredWeightViewCache(), GatheredWeightViewCache())
+        self._gtp_wgrad_table_cache = None
 
     @property
     def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
@@ -223,6 +270,133 @@ class MoKMegakernel(MegakernelBackend):
             fc2_table = ops.make_routed_d_weight_storage_table(list(fc2_main_grads))
             self._split_main_grad_descriptor_cache = (fingerprint, (fc1_table, fc2_table))
         return main_grads, self._split_main_grad_descriptor_cache[1]
+
+    def gtp_forward_weight_views(self):
+        """All-gather the GTP-sharded routed weights and build MOK's forward views.
+
+        Returns ``(fc1_view, fc2_view, gathered)``; ``gathered`` holds the gather buffers the
+        views point into and must stay referenced while the views are in use. FC1 is gathered
+        before FC2, the order of the GTP prefetch chain.
+        """
+        fc1_cache, fc2_cache = self._gtp_view_caches
+        if self.is_first_microbatch:
+            # First consume of an optimizer iteration (or after a load or a device move): the
+            # weights changed, so the converted scales of both layouts are stale. Within the
+            # iteration every gather returns the same content, as the native path's cached
+            # views assume.
+            fc1_cache.invalidate()
+            fc2_cache.invalidate()
+            self.is_first_microbatch = False
+        gathered_fc1 = self.routed_fc1_parameters[0].materialize_group_for_forward()
+        gathered_fc2 = self.routed_fc2_parameters[0].materialize_group_for_forward()
+        fc1_view = gathered_forward_weight_view(
+            gathered_fc1,
+            rows=2 * self.intermediate_size,
+            columns=self.hidden_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            name="FC1",
+            cache=fc1_cache,
+        )
+        fc2_view = gathered_forward_weight_view(
+            gathered_fc2,
+            rows=self.hidden_size,
+            columns=self.intermediate_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            name="FC2",
+            cache=fc2_cache,
+        )
+        return fc1_view, fc2_view, (gathered_fc1, gathered_fc2)
+
+    def gtp_backward_arguments(self, fc1_forward_view, fc2_forward_view):
+        """Weights and gradient buffers of GTP-sharded routed experts for MOK's backward.
+
+        The gradient buffers are GTP's full-shape scratch buffers, zeroed because MOK adds
+        into the buffers it is given. Backward consumes FC2 before FC1, the reverse of the
+        forward order, as the native backward does.
+
+        Returns ``(fc1_view, fc2_view, main_grads, main_grad_storage_tables, wgrads,
+        gathered)`` with ``wgrads = (fc1_buffers, fc2_buffers)`` for
+        :meth:`gtp_finalize_weight_gradients`.
+        """
+        from mok import ops
+
+        fc2_wgrads = [param.grad_buffer() for param in self.routed_fc2_parameters]
+        fc1_wgrads = [param.grad_buffer() for param in self.routed_fc1_parameters]
+        torch._foreach_zero_(fc1_wgrads + fc2_wgrads)
+        gathered_fc2 = self.routed_fc2_parameters[0].materialize_group_for_backward()
+        gathered_fc1 = self.routed_fc1_parameters[0].materialize_group_for_backward()
+        fc1_view = gathered_backward_weight_view(
+            fc1_forward_view,
+            gathered_fc1,
+            rows=2 * self.intermediate_size,
+            columns=self.hidden_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            name="FC1",
+            cache=self._gtp_view_caches[0],
+        )
+        fc2_view = gathered_backward_weight_view(
+            fc2_forward_view,
+            gathered_fc2,
+            rows=self.hidden_size,
+            columns=self.intermediate_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            name="FC2",
+            cache=self._gtp_view_caches[1],
+        )
+        main_grads = (None, fc1_wgrads[0], None, fc2_wgrads[0])
+        # Check GTP's scratch buffers and rebuild their descriptor tables only when an address
+        # changed (as main_grad_arguments does for the native buffers).
+        fingerprint = tuple(
+            (grad.data_ptr(), grad.dtype, tuple(grad.shape)) for grad in fc1_wgrads + fc2_wgrads
+        )
+        if self._gtp_wgrad_table_cache is None or self._gtp_wgrad_table_cache[0] != fingerprint:
+            for name, wgrads in (("FC1", fc1_wgrads), ("FC2", fc2_wgrads)):
+                first = wgrads[0]
+                if first.dtype not in (torch.float32, torch.bfloat16) or not first.is_contiguous():
+                    raise RuntimeError(
+                        f"MOK requires contiguous FP32 or BF16 GTP gradient buffers for {name}, "
+                        f"got dtype={first.dtype}, contiguous={first.is_contiguous()}"
+                    )
+            self._gtp_wgrad_table_cache = (
+                fingerprint,
+                (
+                    ops.make_routed_d_weight_storage_table(fc1_wgrads),
+                    ops.make_routed_d_weight_storage_table(fc2_wgrads),
+                ),
+            )
+        main_grad_storage_tables = self._gtp_wgrad_table_cache[1]
+        return (
+            fc1_view,
+            fc2_view,
+            main_grads,
+            main_grad_storage_tables,
+            (fc1_wgrads, fc2_wgrads),
+            (gathered_fc1, gathered_fc2),
+        )
+
+    def gtp_finalize_weight_gradients(self, wgrads) -> tuple:
+        """Reduce-scatter the routed weight gradients into the shards' main_grad.
+
+        FC2 first, then FC1: GTP finishes reduce-scatters in backward order. Returns the
+        parameter gradients for autograd in the order of ``autograd_routed_parameters``
+        (hook-only gradients, or None while a reduce-scatter is still in flight).
+        """
+        fc1_wgrads, fc2_wgrads = wgrads
+
+        def finalize(parameters, buffers):
+            result = parameters[0].finalize_group_grads(buffers if len(buffers) > 1 else buffers[0])
+            if not isinstance(result, (list, tuple)):
+                result = [result]
+            if len(result) != len(parameters):
+                raise RuntimeError(
+                    "GTP returned an unexpected number of routed weight gradients: "
+                    f"{len(result)} for {len(parameters)} parameters"
+                )
+            return tuple(result)
+
+        fc2_grads = finalize(self.routed_fc2_parameters, fc2_wgrads)
+        fc1_grads = finalize(self.routed_fc1_parameters, fc1_wgrads)
+        return fc1_grads + fc2_grads
 
     def finish_routed_weight_gradients(self) -> tuple[torch.Tensor, ...]:
         """Finalize and return routed weight gradients."""
@@ -347,6 +521,8 @@ class MoKMegakernel(MegakernelBackend):
         del missing_keys, unexpected_keys, error_msgs
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        self._gtp_view_caches = (GatheredWeightViewCache(), GatheredWeightViewCache())
+        self._gtp_wgrad_table_cache = None
         self.is_first_microbatch = True
 
     def _apply(self, *args, **kwargs):
@@ -383,6 +559,8 @@ class MoKMegakernel(MegakernelBackend):
         # Invalidate derived views after conversion; parameters stay native-owned.
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        self._gtp_view_caches = (GatheredWeightViewCache(), GatheredWeightViewCache())
+        self._gtp_wgrad_table_cache = None
         self.is_first_microbatch = True
         return out
 
