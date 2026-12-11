@@ -393,7 +393,13 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
     @staticmethod
     def _all_gather_tensor(t, group, dim):
         """All-gather equal-size shards of ``t`` over ``group`` and concat along ``dim``."""
-        shards = [torch.empty_like(t) for _ in range(get_pg_size(group))]
+        group_size = get_pg_size(group)
+        if dim == 0 and t.is_cuda and torch.distributed.get_backend(group) == "nccl":
+            # NCCL writes row shards in rank order, already in the final concatenated layout.
+            result = t.new_empty((group_size * t.size(0), *t.shape[1:]))
+            torch.distributed.all_gather_into_tensor(result, t.contiguous(), group)
+            return result
+        shards = [torch.empty_like(t) for _ in range(group_size)]
         torch.distributed.all_gather(shards, t.contiguous(), group)
         return torch.cat(shards, dim=dim)
 

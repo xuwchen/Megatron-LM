@@ -241,11 +241,12 @@ def test_muon_optimizer_gtp_remat_pad_length_scale_correction(monkeypatch, tp_mo
         "megatron.core.optimizer.emerging_optimizers.get_pg_rank", lambda group: gtp_rank
     )
 
-    def fake_all_gather(shards, _local_grad, _group):
-        shards[0].copy_(full_grad[:4])
-        shards[1].copy_(full_grad[4:])
-
-    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_into_tensor",
+        lambda output, local_grad, group: output.copy_(full_grad),
+    )
 
     calls = []
 
