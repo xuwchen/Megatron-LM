@@ -61,8 +61,10 @@ chunks that mix FP32 and BF16 state or masters reuse it rather than adding to th
 of managers, such as dense and expert `DistributedOptimizer` children or the outer split Muon +
 Adam chain, steps them one after another: only the first child restores its first chunk ahead of
 the update, and each later child restores its own when its step begins.
-LayerWise has at most one non-empty Muon child, so its internal state manager uses the same
-two-slot bound and counts as the first child of the outer chain.
+LayerWise can have separate dense and expert Muon children. These managers share the same
+pool: only the first child's state is prefetched during gradient finalization, and each later
+child starts its prefetch immediately before its update. Nested LayerWise chains still honor
+outer-chain deferral, so the two-window bound spans the complete Muon + Adam chain.
 
 A chain shares one pair of staging windows across its managers and keeps it alive while the
 children step, so each child hands its windows to the next one instead of freeing them. Freeing
@@ -78,8 +80,8 @@ does not block the host at the forward boundary.
 
 Every `ChainedOptimizer` recursively shares one copy-stream pair and one two-slot staging pool
 across its LayerWise and sibling `DistributedOptimizer` managers, including ordinary Adam
-dense/expert chains. LayerWise starts its single managed child's first state chunk during gradient
-finalization, then pipelines that child's later chunks with optimizer compute. A host synchronization is used only for synchronous
+dense/expert chains. LayerWise starts only its first managed child's state chunk during gradient
+finalization, then pipelines each child's chunks with optimizer compute. A host synchronization is used only for synchronous
 distributed-checkpoint access and one-time lazy state initialization.
 
 Selected master bindings and supported full-size state bindings become CPU tensors as soon as their
@@ -128,3 +130,22 @@ selected payload for small managers. Only its current block is retained by the a
 are owned by their live tensor views and can be released when checkpoint state is replaced.
 Oversized tensors use a dedicated power-of-two block. A partially used current block and allocator
 caching can still retain host memory. Checkpoint tensors retain their original shapes and dtypes.
+
+### Layer-sharded and hybrid Muon
+
+BF16 compact-layout offload accepts exactly `TensorParallelMuon` and `LayerShardedMuon`, both
+of which maintain one full-size FP32 momentum tensor per parameter. AdaptiveMuon and other
+subclasses remain unsupported. Use `--muon-tp-mode layer_sharded --muon-no-split-qkv` for whole
+matrix layer sharding, or choose separate dense/expert modes with `--muon-expert-tp-mode`.
+Split-QKV can be used by a TensorParallelMuon dense child while experts use layer sharding.
+
+Collective optimizers select the offload fraction and build chunks independently for each
+parameter group. Different dense inventories must not change the resident expert subset or
+its collective schedule. The fraction is therefore approximate within each group. Group
+process axes resolve through `is_expert_parallel`, which survives subset repacking. Layer-sharded
+Newton-Schulz homes are LPT-balanced within each chunk; exchange plans are cached by parameter
+identities and process-group domain. These metadata caches contain no persistent tensor buffers.
+
+The master-weight restore window is still full-size; the shared two-window bound applies to
+optimizer tensor-state staging, with the existing exception for oversized atomic parameters.
+Existing FP8 synchronization, checkpoint, CUDA graph, FSDP, and compact-layout restrictions apply.
