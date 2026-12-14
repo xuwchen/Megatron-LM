@@ -82,6 +82,15 @@ dense/expert chains. LayerWise starts its single managed child's first state chu
 finalization, then pipelines that child's later chunks with optimizer compute. A host synchronization is used only for synchronous
 distributed-checkpoint access and one-time lazy state initialization.
 
+Pinned host storage uses exact-size, 256-byte-aligned views of power-of-two blocks instead of
+one pinned allocation per tensor. This reduces host allocator rounding overhead for irregular
+parameter sizes; it does not reduce the logical optimizer state size or change the GPU staging
+bound. Each manager uses blocks of at most 1 GiB, reduced to a power of two covering its estimated
+selected payload for small managers. Only its current block is retained by the arena; older blocks
+are owned by their live tensor views and can be released when checkpoint state is replaced.
+Oversized tensors use a dedicated power-of-two block. A partially used current block and allocator
+caching can still retain host memory. Checkpoint tensors retain their original shapes and dtypes.
+
 Selected master bindings and supported full-size state bindings become CPU tensors as soon as their
 asynchronous D2H copies are enqueued. CUDA readers must restore them through the optimizer offload
 lifecycle, and host readers must first call the checkpoint synchronization hook. The training loop
