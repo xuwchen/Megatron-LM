@@ -213,7 +213,7 @@ def test_layerwise_offload_rejects_multiple_nonempty_muon_children():
     optimizer.expt_dp_params_list = []
     optimizer.overlap_param_gather = False
 
-    with pytest.raises(AssertionError, match="at most one non-empty TensorParallelMuon child"):
+    with pytest.raises(AssertionError, match="at most one non-empty Muon child"):
         optimizer._enable_chunked_optimizer_state_offload(wrapped_optimizers)
 
 

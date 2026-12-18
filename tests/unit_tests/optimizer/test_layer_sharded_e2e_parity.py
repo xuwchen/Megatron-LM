@@ -85,9 +85,6 @@ class _LayerShardedHarness(_Harness):
     def _on_model_built(self, model_chunks, optimizer, args):
         found = []
         self.offload_managers = []
-        self.pre_forward_sync_required = (
-            optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
-        )
 
         def visit(opt):
             if isinstance(opt, LayerShardedMuon):

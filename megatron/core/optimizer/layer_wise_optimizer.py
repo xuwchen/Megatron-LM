@@ -956,7 +956,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             offload_children.append((optimizer, master_params))
         assert len(offload_children) <= 1, (
             "LayerWise chunked optimizer state offload assumes at most one non-empty "
-            f"TensorParallelMuon child; got {len(offload_children)}"
+            f"Muon child; got {len(offload_children)}"
         )
         # The whole-param FP8 gather reads the owners' fp32 masters. With parameter-gather
         # overlap it runs in the next forward, so the training loop forces it at the iteration
