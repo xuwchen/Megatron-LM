@@ -1454,10 +1454,6 @@ class TestSingleRankDenseGroup:
 
 
 def test_hybrid_offload_prefetch_waits_for_each_child_step():
-    from types import SimpleNamespace
-
-    from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
-
     calls = []
 
     class Child:

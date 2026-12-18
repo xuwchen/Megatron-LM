@@ -739,12 +739,11 @@ class LayerShardedMuon(TensorParallelMuon):
                 default_stream.wait_stream(s)
 
     def _plan_for(
-        self, group_index: int, params: list[torch.Tensor], gtp_remat_group, tp_group
+        self, params: list[torch.Tensor], gtp_remat_group, tp_group
     ) -> _GroupExchangePlan:
-        """The cached exchange plan for this group's grad-bearing params.
+        """Cache routing metadata per grad-bearing parameter subset and process-group domain.
 
-        Rebuilt only when the param set changes (a direct-API caller dropping a grad);
-        the wired path hits the cache every step.
+        Repeated chunks reuse their own plans, including when calls alternate between subsets.
         """
         param_ids = tuple(id(p) for p in params)
         key = (param_ids, id(gtp_remat_group), id(tp_group))
@@ -840,7 +839,7 @@ class LayerShardedMuon(TensorParallelMuon):
             params = [p for p in group["params"] if p.grad is not None]
             if not params:
                 continue
-            plan = self._plan_for(group_index, params, gtp_remat_group, tp_group)
+            plan = self._plan_for(params, gtp_remat_group, tp_group)
 
             # 1. Momentum update on the local shard.
             with _phase("momentum"):
