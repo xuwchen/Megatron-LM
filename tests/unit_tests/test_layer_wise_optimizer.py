@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
 from contextlib import nullcontext
@@ -321,6 +321,8 @@ def test_ddp_start_param_sync_skips_pinned_layerwise_buckets_and_selective_reset
     )
     dispatched = []
     ddp = SimpleNamespace(
+        overlap_param_gather_with_optimizer_step=False,
+        param_gather_bucket_groups=lambda force_sync=False: [pinned_layerwise, distopt_group],
         bucket_groups=[pinned_layerwise, distopt_group],
         expert_parallel_bucket_groups=[],
         _start_bucket_group_param_sync=lambda group, force_sync=False: dispatched.append(
