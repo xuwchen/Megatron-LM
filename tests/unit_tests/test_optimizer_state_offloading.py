@@ -180,21 +180,10 @@ def test_precision_aware_init_state_fn_gates_param_remainders_on_bf16(
                 'bf16': True,
                 'use_layer_wise_distributed_optimizer': True,
                 'layer_wise_param_layout': 'compact',
-                'muon_tp_mode': 'layer_sharded',
-                'muon_split_qkv': False,
-            },
-            'does not support.*layer_sharded',
-        ),
-        (
-            {
-                'optimizer': 'muon',
-                'bf16': True,
-                'use_layer_wise_distributed_optimizer': True,
-                'layer_wise_param_layout': 'compact',
                 'muon_tp_mode': 'duplicated',
                 'muon_expert_tp_mode': 'layer_sharded',
             },
-            'does not support.*layer_sharded',
+            'does not support hybrid Muon TP modes',
         ),
         (
             {
@@ -1868,3 +1857,16 @@ def test_group_partition_keeps_expert_chunks_identical_across_peers(
                 assert len(ids) == len(chunk.params)
                 expert_chunks.append(ids)
         assert expert_chunks == expected
+
+
+def test_muon_offload_accepts_layer_sharded_mode():
+    """Supported collective Muon children retain the compact BF16 offload contract."""
+    OptimizerConfig(
+        optimizer='muon',
+        bf16=True,
+        use_distributed_optimizer=True,
+        layer_wise_param_layout='compact',
+        muon_tp_mode='layer_sharded',
+        muon_split_qkv=False,
+        chunked_optimizer_state_offload=True,
+    ).validate()
