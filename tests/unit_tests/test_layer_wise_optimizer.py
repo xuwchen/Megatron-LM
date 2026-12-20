@@ -1451,3 +1451,33 @@ class TestSingleRankDenseGroup:
             torch.distributed.all_gather_object(owners, owned, group=expt_dp)
             assert sum(owners) == 1, "Each expert matrix must have exactly one owner"
         _assert_trains_like_reference(model, optimizer, steps=2)
+
+
+@pytest.mark.parametrize('deferred', [False, True])
+def test_hybrid_offload_prefetch_order(deferred):
+    """The outer chain can defer the first state chunk without deferring masters."""
+    calls = []
+
+    def child(name):
+        return SimpleNamespace(
+            prefetch_optimizer_master_weights_for_step=lambda: calls.append((name, 'master')),
+            prefetch_optimizer_state_for_step=lambda: calls.append((name, 'state')),
+        )
+
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.config = SimpleNamespace(
+        chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0
+    )
+    optimizer.chained_optimizers = [child('dense'), child('expert')]
+    optimizer._managed_optimizer_state_offload_indices = (0, 1)
+    optimizer._defer_optimizer_state_prefetch_to_step = deferred
+    optimizer.prefetch_optimizer_state_for_gradient_finalization()
+    expected = [('dense', 'master'), ('expert', 'master')]
+    if not deferred:
+        expected.append(('dense', 'state'))
+    assert calls == expected
+
+    for index, name in enumerate(('dense', 'expert')):
+        calls.clear()
+        optimizer._before_child_step(index)
+        assert calls == [(name, 'state')]
