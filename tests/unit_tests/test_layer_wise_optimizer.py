@@ -189,32 +189,35 @@ def test_layerwise_fraction_zero_skips_offload_specific_child_inspection(monkeyp
     LayerWiseDistributedOptimizer._before_child_step(optimizer, 0)
 
 
-def test_layerwise_offload_rejects_multiple_nonempty_muon_children():
-    """The supported LayerWise offload schema has at most one local Muon child."""
-
+def test_layerwise_offload_initializes_each_muon_child_once():
+    """Hybrid children each get one group-partitioned manager, without reinitializing siblings."""
     from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+    from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
 
-    class FakeWrappedOptimizer:
-        def __init__(self, optimizer):
-            self.optimizer = optimizer
+    calls = []
+
+    class Wrapped:
+        def __init__(self, kind):
+            self.optimizer = object.__new__(kind)
+            self.optimizer.param_groups = [{'params': [object()]}]
             self.fp32_from_float16_groups = [[]]
-            self._optimizer_state_offloader = None
 
-    wrapped_optimizers = []
-    for _ in range(2):
-        raw_optimizer = object.__new__(TensorParallelMuon)
-        raw_optimizer.param_groups = [{"params": [object()]}]
-        wrapped_optimizers.append(FakeWrappedOptimizer(raw_optimizer))
+        def enable_chunked_optimizer_state_offload(self, **kwargs):
+            calls.append(self)
+            assert kwargs['partition_by_param_group']
+            self._optimizer_state_offloader = SimpleNamespace(selected_params=(object(),))
 
-    # Offload is only supported on the compact layout.
-    optimizer = LayerWiseDistributedOptimizer.__new__(LayerWiseDistributedOptimizer)
-    optimizer.param_layout = "compact"
+        def set_optimizer_state_offload_deferred_lifecycle(self, **kwargs):
+            assert kwargs['state_prefetch_to_step']
+
+    children = [Wrapped(TensorParallelMuon), Wrapped(LayerShardedMuon)]
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.param_layout = 'compact'
     optimizer.dp_cp_params_list = []
     optimizer.expt_dp_params_list = []
     optimizer.overlap_param_gather = False
-
-    with pytest.raises(AssertionError, match="at most one non-empty Muon child"):
-        optimizer._enable_chunked_optimizer_state_offload(wrapped_optimizers)
+    optimizer._enable_chunked_optimizer_state_offload(children)
+    assert calls == children
 
 
 def test_layerwise_offload_rejects_padded_param_layout(monkeypatch):
