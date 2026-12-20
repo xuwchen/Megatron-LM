@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import math
@@ -570,23 +570,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         Returns:
             Dict mapping ``id(param)`` -> ``(g_home, t_home)``.
         """
-        from megatron.core.optimizer.layer_sharded_muon import ParamSharding
+        from megatron.core.optimizer.layer_sharded_muon import assign_ns_homes_lpt
 
-        num_bins = gtp_remat_size * tp_size
-        candidates = [
-            (spec.ns_cost, p)
-            for p, spec in zip(params, specs)
-            if spec.sharding is not ParamSharding.REPLICATED
-        ]
-        candidates.sort(key=lambda c: -c[0])  # stable: equal costs keep param order
-        bin_cost = [0] * num_bins
-        assignment = {}
-        for cost, p in candidates:
-            min_bin = min(range(num_bins), key=lambda b: bin_cost[b])
-            # Bin b -> (g_home, t_home) = (b // tp_size, b % tp_size).
-            assignment[id(p)] = (min_bin // tp_size, min_bin % tp_size)
-            bin_cost[min_bin] += cost
-        return assignment
+        by_index = assign_ns_homes_lpt(specs, gtp_remat_size, tp_size)
+        return {id(params[index]): home for index, home in by_index.items()}
 
     @staticmethod
     def compute_full_param_layout(
