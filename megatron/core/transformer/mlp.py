@@ -551,11 +551,8 @@ def apply_swiglu_sharded_factory(
     if gtp_size > 1 and not is_dp_sharded:
         from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_swiglu_sharded_factory
 
-        return attach_optimizer_factory(
-            make_gtp_swiglu_sharded_factory(
-                original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
-            ),
-            original_sh_ten,
+        return make_gtp_swiglu_sharded_factory(
+            original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
         )
 
     @torch.no_grad()

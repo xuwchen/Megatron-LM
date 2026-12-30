@@ -13,10 +13,14 @@ import torch.distributed as dist
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing import ShardedTensor
 from megatron.core.dist_checkpointing.dict_utils import dict_list_map_outplace
-from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
+from megatron.core.dist_checkpointing.mapping import (
+    LocalNonpersistentObject,
+    set_checkpoint_parameter_id,
+)
 from megatron.core.dist_checkpointing.optimizer import attach_optimizer_factory
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer, Range
 from megatron.core.ssm.gated_delta_product import _gtp_split_tensor_factory, _split_tensor_factory
+from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_checkpoint_factory
 
 pytestmark = pytest.mark.internal
 _SECTIONS = [4, 6]
@@ -273,9 +277,9 @@ def test_gdp_conv_adam_fragment():
     _check_section_fragment(_gdp_conv_state("cpu"), torch.arange(7.0, 20.0), {".v", ".k", ".q"})
 
 
-@pytest.mark.parametrize("gtp_size", [1, 2])
+@pytest.mark.parametrize("gtp_size,padding", [(1, 0), (2, 0), (2, 2)])
 @pytest.mark.parametrize("singleton", [False, True])
-def test_swiglu_adam_sections(gtp_size, singleton):
+def test_swiglu_adam_sections(gtp_size, padding, singleton):
     from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 
     parameter = torch.nn.Parameter(torch.arange(12.0).reshape(4, 3))
@@ -283,10 +287,15 @@ def test_swiglu_adam_sections(gtp_size, singleton):
     source = ShardedTensor.from_rank_offsets(
         "weight", parameter, (0, 0, gtp_size), replica_id=(0, 0, 1)
     )
+    source.gtp_pad_length = padding
     factory = apply_swiglu_sharded_factory(source, (), singleton)
-    # The slice crosses both halves locally. GTP rank zero owns only gate rows.
-    expected = {"_w", "_v"} if gtp_size == 1 else {"_w"}
+    # Only unpadded GTP rank zero owns exclusively gate rows.
+    expected = {"_w", "_v"} if gtp_size == 1 or padding else {"_w"}
     state = _optimizer_state(parameter, factory, "fully_sharded_model_space", (4, 11))[0]
+    if padding:
+        # The up projection starts at row zero under its own key, or after three gate rows.
+        chunks = state["exp_avg"].build()["chunks"].values()
+        assert [c.global_offset for c in chunks] == [(1, 1), (2, 0), (0 if singleton else 3, 0)]
     _check_section_fragment(state, torch.arange(4.0, 11.0), expected if singleton else {""})
 
 
@@ -304,3 +313,65 @@ def test_dispatch_rejects_missing_metadata_before_gather():
         with pytest.raises(ValueError, match="source-bound model metadata"):
             _optimizer_state(parameter, None, "fully_reshardable", None)
         gather.assert_not_called()
+
+
+def _padded_model(reference, tp_size, tp_rank, gtp_size, gtp_rank, dp_rank=0):
+    logical = reference.chunk(tp_size)[tp_rank]
+    # Quantization-like alignment makes source and destination physical shapes differ.
+    padding = -len(logical) % (gtp_size * 4)
+    physical = torch.nn.functional.pad(logical, (0, 0, 0, padding))
+    parameter = torch.nn.Parameter(physical.chunk(gtp_size)[gtp_rank].clone())
+    payload = parameter.detach().clone()
+    set_checkpoint_parameter_id(payload, parameter)
+    offset = (0, tp_rank * gtp_size + gtp_rank, tp_size * gtp_size)
+    source = ShardedTensor.from_rank_offsets("weight", payload, offset, replica_id=(0, 0, dp_rank))
+    source.gtp_pad_length = padding
+    factory = make_gtp_checkpoint_factory(
+        source, parameter, 0, tp_rank, tp_size, gtp_rank, gtp_size
+    )
+    if padding:
+        assert factory.optimizer_factory.data is payload
+    return parameter, factory
+
+
+@pytest.mark.parametrize("fragment", [(1, 10), (9, 12), (12, 12)])
+def test_padded_adam_partial_shard(fragment):
+    """Rank 2 has six live elements. Cover a crossing, pure padding and an empty range."""
+    reference = torch.arange(30, dtype=torch.float32).reshape(10, 3)
+    parameter, factory = _padded_model(reference, 1, 0, 4, 2)
+    state = _optimizer_state(parameter, factory, "fully_sharded_model_space", fragment)
+    entry = state[0]["exp_avg"]
+    parts = entry.build()
+    for part in parts.get("chunks", {}).values():
+        assert part.global_shape == reference.shape and part.flattened_range is None
+    restored = _restore(entry, parts)
+    assert restored.is_set_to(entry.data)
+    expected = torch.nn.functional.pad(reference[8:].flatten() + _SLOT_OFFSETS["exp_avg"], (0, 6))
+    assert torch.equal(restored, expected[slice(*fragment)])
+
+
+@pytest.mark.parametrize('mode', ['fully_reshardable', 'fully_sharded_model_space'])
+@pytest.mark.parametrize(
+    'rows,source,target',
+    [(20, (2, 2), (1, 4)), (20, (1, 4), (2, 2)), (24, (1, 2), (1, 4)), (24, (1, 4), (1, 2))],
+)
+def test_padded_adam_dcp_changes_tp_and_gtp(cpu_checkpoint_dir, mode, rows, source, target):
+    rank, world = dist.get_rank(), dist.get_world_size()
+    assert world >= 8 and world % 8 == 0, 'Run on eight ranks'
+    # At 24 rows only GTP4 needs padding. Exercise both plain tensor and factory readers.
+    reference = torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 3)
+
+    def request(tp, gtp, *, loading):
+        replica, tp_rank = divmod(rank, tp)
+        dp_rank, gtp_rank = divmod(replica, gtp)
+        parameter, factory = _padded_model(reference, tp, tp_rank, gtp, gtp_rank, dp_rank)
+        fragment = _dp_fragment(parameter, mode, dp_rank, world // (tp * gtp))
+        state = _optimizer_state(parameter, factory, mode, fragment, loading=loading)
+        logical = reference.chunk(tp)[tp_rank]
+        return state, (logical, parameter.shape[0], gtp_rank, fragment)
+
+    writer, _ = request(*source, loading=False)
+    dist_checkpointing.save({"state": writer}, cpu_checkpoint_dir)
+    reader, expected = request(*target, loading=True)
+    loaded = dist_checkpointing.load({"state": reader}, cpu_checkpoint_dir)["state"][0]
+    _assert_adam_shard(loaded, mode, *expected)

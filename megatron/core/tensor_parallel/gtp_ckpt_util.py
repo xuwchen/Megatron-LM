@@ -13,6 +13,7 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensor,
     ShardedTensorFactory,
 )
+from megatron.core.dist_checkpointing.optimizer import attach_optimizer_factory
 from megatron.core.transformer.utils import cat_with_oom_fallback
 
 
@@ -25,7 +26,7 @@ def make_gtp_swiglu_sharded_factory(
     """Map contiguous GTP slices of a TP-local gate/up pair to checkpoint regions.
 
     Unpadded shards use two equal local tiles; padded shards intersect the
-    logical gate/up regions. Merging restores the physical local row slice.
+    logical gate/up regions. Both paths bind the optimizer companion once.
     """
     if getattr(original_sh_ten, "gtp_pad_length", 0):
         return _make_padded_swiglu_factory(
@@ -72,7 +73,7 @@ def make_gtp_swiglu_sharded_factory(
             )
         return pieces
 
-    return ShardedTensorFactory(
+    factory = ShardedTensorFactory(
         original_sh_ten.key,
         original_sh_ten.data,
         build,
@@ -80,6 +81,7 @@ def make_gtp_swiglu_sharded_factory(
         original_sh_ten.replica_id,
         flattened_range=original_sh_ten.flattened_range,
     )
+    return attach_optimizer_factory(factory, original_sh_ten)
 
 
 @dataclass(kw_only=True)
@@ -165,9 +167,10 @@ def _row_factory(
         result[valid_rows:].zero_()
         return result
 
-    return GTPCheckpointFactory(
+    factory = GTPCheckpointFactory(
         shard.key, shard.data, build, merge, shard.replica_id, physical_shard=template, **layout
     )
+    return attach_optimizer_factory(factory, shard)
 
 
 def make_gtp_checkpoint_factory(

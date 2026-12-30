@@ -1580,14 +1580,34 @@ def test_gdn_projection_replays_after_gtp_checkpoint_merge():
 
 
 @pytest.mark.single_rank
-def test_ssm_adam_fragment_replays_after_section_merge():
+@pytest.mark.parametrize("padded_mamba", [False, True])
+def test_ssm_adam_fragment_replays_after_section_merge(padded_mamba):
     """Replay a first-moment update after restoring a fragment across SSM sections."""
     from dataclasses import replace
 
+    from megatron.core.dist_checkpointing import ShardedTensor
+    from megatron.core.ssm.utils import _split_tensor_factory
+    from megatron.core.tensor_parallel.gtp_ckpt_util import physical_gtp_shard
     from tests.unit_tests.dist_checkpointing import test_gtp_adam_sections as adam
 
     seeded()
-    template = adam._gdp_conv_state("cuda")["exp_avg"]
+    if padded_mamba:
+        # Gathered Mamba projection, rank 1 owns four real rows followed by padding.
+        weight = torch.randn(12, 3, device="cuda")
+        parameter, shard = adam._padded_model(weight, 1, 0, 2, 1)
+        physical = physical_gtp_shard(shard)
+        factory = _split_tensor_factory(
+            ShardedTensor.from_rank_offsets("weight", weight, replica_id=(0, 1, 0)),
+            [3, 3, 2, 2, 2],
+            ["z", "x", "B", "C", "dt"],
+            0,
+            optimizer_source=physical,
+            shard_offset=physical.data.numel(),
+        )
+        state = adam._optimizer_state(parameter, factory, "fully_sharded_model_space", (4, 17))[0]
+    else:
+        state = adam._gdp_conv_state("cuda")
+    template = state["exp_avg"]
     moment = torch.randn_like(template.data)
     grad = torch.randn_like(moment)
 
@@ -1598,4 +1618,7 @@ def test_ssm_adam_fragment_replays_after_section_merge():
     outputs, _ = assert_replays_bit_exact(
         update, (moment,), replays=3, backward=False, what="SSM Adam first moment"
     )
-    assert torch.equal(outputs["out"], moment.clone().lerp_(grad, 0.1))
+    expected = moment.clone()
+    if padded_mamba:
+        expected[8:].zero_()  # Two C elements, six dt elements, then five padding elements.
+    assert torch.equal(outputs["out"], expected.lerp_(grad, 0.1))

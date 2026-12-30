@@ -993,6 +993,8 @@ def _worker_mamba_replicated_param_replica_ids(rank, world_size, port):
         ),
         mamba_bda=get_bias_dropout_add,
     )
+    # Align the 18,560 projection rows to 256 so the GTP checkpoint wraps a padded shard.
+    update_gtp_config(pad_for_alignment=128)
     layer = MambaLayer(config, submodules, layer_number=1, pg_collection=pg).cuda()
     assert any(
         isinstance(p, GTPShardedParam) for p in layer.parameters()
@@ -1003,6 +1005,12 @@ def _worker_mamba_replicated_param_replica_ids(rank, world_size, port):
     # metadata, which uses the gtp_remat-inclusive default). The replicate group would collide.
     metadata = {'dp_cp_group': ps.get_data_parallel_group(with_context_parallel=True)}
     sd = layer.mixer.sharded_state_dict(prefix='mixer.', metadata=metadata)
+
+    weight = layer.mixer.in_proj.weight
+    assert weight.pad_length > 0
+    shard = sd['mixer.in_proj.weight'].for_optimizer(legacy_unsplit=True)
+    assert isinstance(shard, ShardedTensor)
+    assert shard.local_shape == weight.shape
 
     target_bases = {'A_log', 'dt_bias', 'D', 'conv1d.weight', 'conv1d.bias'}
     local = {}

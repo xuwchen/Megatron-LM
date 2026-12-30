@@ -134,6 +134,16 @@ To change TP with unsplit projections, first reload at the original TP size and
 save a new checkpoint. Legacy `module.module.` keys are used only for numbered
 layers from a single stage and chunk when the canonical key is absent.
 
+### Padded Adam state with logical model factories
+
+Padded GTP model factories expose an Adam companion in the same logical row
+coordinates. Full states and arbitrary flat fragments save only real rows,
+including fragments that contain only padding. Loading restores their physical
+shape with a zero tail. The source identity comes from the full payload rather
+than a trimmed view, so a dequantized native-FP8 payload retains its registered
+parameter identity. This extension uses the existing #9258 model factory;
+it does not change its model serialization or legacy-layout restrictions.
+
 ### Workflow for Changing Model Parallelism
 
 You can combine formats to optimize both flexibility and performance:

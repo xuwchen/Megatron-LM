@@ -1854,6 +1854,10 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         in_proj_gtp_remat_size = getattr(self.in_proj.weight, "gtp_remat_size", 1)
         gtp_rank = None
         if in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight):
+            from megatron.core.tensor_parallel.gtp_api import gtp_replica_rank
+            from megatron.core.tensor_parallel.gtp_ckpt_util import physical_gtp_shard
+
+            in_proj_source = physical_gtp_shard(in_proj_source)
             gtp_remat_group = self.in_proj.weight.group
             # in_proj.weight was already built at the sharded size by the submodule
             # sharded_state_dict above — and, for native-FP8 GTP, dequantized to BF16 there
@@ -1869,8 +1873,6 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             if gathered.shape[0] != in_proj_dim:
                 gathered = gathered[:in_proj_dim].contiguous()
             # Distinguish replicas of the gathered model from the local Adam shards.
-            from megatron.core.tensor_parallel.gtp_api import gtp_replica_rank
-
             dp_cp_rank = gtp_replica_rank(self.in_proj.weight)
             gtp_rank = torch.distributed.get_rank(gtp_remat_group)
             sharded_state_dict[f"{prefix}in_proj.weight"] = make_tp_sharded_tensor_for_checkpoint(

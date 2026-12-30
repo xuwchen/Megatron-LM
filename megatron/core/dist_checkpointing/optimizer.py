@@ -9,7 +9,7 @@ import logging
 import math
 from copy import deepcopy
 from dataclasses import replace
-from typing import Dict, Iterable, Tuple, Union
+from typing import Dict, Iterable, Tuple, TypeVar, Union
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,8 @@ from .mapping import (
     get_checkpoint_parameter_id,
 )
 from .utils import extract_sharded_tensors_and_factories
+
+_FactoryT = TypeVar("_FactoryT", bound=ShardedTensorFactory)
 
 KEEP_VARS_HINT = (
     " Make sure state dict contains original torch.nn.Parameters (not pure torch.Tensors)"
@@ -236,8 +238,8 @@ def _merge_optimizer_fragment(state: ShardedStateDict) -> torch.Tensor:
 
 
 def attach_optimizer_factory(
-    factory: ShardedTensorFactory, source: ShardedTensor, *, shard_offset: int = 0
-) -> ShardedTensorFactory:
+    factory: _FactoryT, source: ShardedTensor, *, shard_offset: int = 0
+) -> _FactoryT:
     """Use a meta tensor to recover section offsets without gathering model weights."""
     if source.data is None:
         raise ValueError("Adam checkpoint layout requires a physical source tensor")
@@ -248,8 +250,9 @@ def attach_optimizer_factory(
     @torch.no_grad()
     def build(key, data, replica_id, flattened_range):
         parts = build_sections(key, meta, replica_id, None)
-        if not isinstance(parts, list) or not parts:
-            raise ValueError('Optimizer section metadata must be a nonempty ordered list')
+        if not isinstance(parts, (list, dict)) or not parts:
+            raise ValueError("Optimizer section metadata must be a nonempty list or dict")
+        sections = parts.values() if isinstance(parts, dict) else parts
         span = flattened_range or slice(0, physical_numel)
         start = shard_offset + _fragment_start(span, data.numel(), physical_numel)
         flat = data.detach().reshape(-1)
@@ -257,7 +260,7 @@ def attach_optimizer_factory(
         chunks = []
         # Intersect the DP interval with each section before tiling in section coordinates.
         section_start = 0
-        for part in parts:
+        for part in sections:
             if isinstance(part, LocalNonpersistentObject):
                 continue
             if not isinstance(part, ShardedTensor):
