@@ -15,7 +15,6 @@ replays live in ``context_parallel/runtime/test_te_replay.py`` and
 
 import os
 from contextlib import nullcontext
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -62,6 +61,7 @@ from tests.unit_tests.grouped_mlp_test_utils import (
     canonical_config,
     canonical_experts,
     canonical_recipe,
+    require_canonical_situglu,
 )
 from tests.unit_tests.test_utilities import (
     Utils,
@@ -386,8 +386,10 @@ class TestTEWrappers:
     @pytest.mark.internal
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="canonical grouped GLU requires Blackwell")
-    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
-    def test_canonical_grouped_mlp_replays(self, monkeypatch, grouped_mlp_fusions, precision):
+    @pytest.mark.parametrize(
+        "precision,situ", [("bf16", False), ("mxfp8", False), ("nvfp4", False), ("mxfp8", True)]
+    )
+    def test_canonical_grouped_mlp_replays(self, monkeypatch, grouped_mlp_fusions, precision, situ):
         """Canonical dispatch replays without packing weights or silently losing fusion.
 
         The quantized dGLU uses cuDNN's deterministic probability-gradient reduction.
@@ -395,11 +397,15 @@ class TestTEWrappers:
         the determinism request explicitly, rather than claim atomic dprob is exact.
         """
         require_canonical_grouped_glu(precision)
+        if situ:
+            require_canonical_situglu(precision)
 
         monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
         monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
         seeded()
-        config = replace(canonical_config(precision), moe_ffn_hidden_size=1024)
+        config = canonical_config(
+            precision, moe_ffn_hidden_size=1024, situ_scales=(4.0, 25.0) if situ else None
+        )
         experts = canonical_experts(config, ProcessGroupCollection.use_mpu_process_groups())
         assert isinstance(experts, TEGroupedMLP)
         for param in experts.parameters():
@@ -416,7 +422,7 @@ class TestTEWrappers:
             def forward(self, inputs, probs):
                 with te.autocast(enabled=recipe is not None, recipe=recipe):
                     output, _ = self.experts(inputs, splits, probs)
-                assert_canonical_fused(self.experts, precision)
+                assert_canonical_fused(self.experts, precision, situglu=situ)
                 return output
 
         module = Block()

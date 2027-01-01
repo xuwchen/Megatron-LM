@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 import megatron.core.extensions.transformer_engine as te_extension
 import megatron.core.transformer.moe.experts as experts_module
-from megatron.core.activations import squared_relu
+from megatron.core.activations import situ_glu, squared_relu
 from megatron.core.extensions import transformer_engine as te_ext
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
@@ -29,6 +29,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 from megatron.training.arguments import _add_network_size_args, parse_args
 from megatron.training.initialize import _set_random_seed
+from tests.unit_tests.grouped_mlp_test_utils import canonical_config
 from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 
 
@@ -1272,6 +1273,9 @@ def test_make_scaled_activation_requires_exact_situ_glu(monkeypatch):
     with pytest.raises(RuntimeError, match="ScaledSiTUGLU"):
         module._make_scaled_activation()
 
+    fake_te.pytorch.ops.ScaledSiTUGLU = lambda *, beta1, glu_interleave_size: None
+    assert not module._is_fused_impl_supported()
+
     def scaled_situ_glu(*, beta1, beta2, glu_interleave_size):
         return beta1, beta2, glu_interleave_size
 
@@ -1279,7 +1283,55 @@ def test_make_scaled_activation_requires_exact_situ_glu(monkeypatch):
     assert module._is_fused_impl_supported()
     assert module._make_scaled_activation() == (2.5, 11.0, 16)
     module.config.moe_megakernel_backend = None
-    assert not module._is_fused_impl_supported()
+    assert module._is_fused_impl_supported()
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (dict(situ_scales=(float("nan"), 25)), "clamp_scale must be positive"),
+        (dict(situ_scales=(4, float("inf"))), "clamp_scale_linear must be positive"),
+        (dict(situ_scales=(4, None)), "clamp_scale_linear"),
+        (dict(glu_linear_offset=1.0), "glu_linear_offset"),
+        (dict(recompute_granularity="selective", recompute_modules=["moe_act"]), "moe_act"),
+    ],
+)
+def test_fused_situ_rejects_unsupported_options(overrides, match):
+    options = {"situ_scales": (4, 25), **overrides}
+    with pytest.raises(ValueError, match=match):
+        canonical_config("bf16", **options)
+
+
+@pytest.mark.parametrize("fuse_routed", [False, True])
+def test_situ_requires_ordinary_shared_expert(fuse_routed):
+    options = dict(
+        situ_scales=(4.0, 25.0),
+        moe_shared_expert_intermediate_size=512,
+        use_transformer_engine_op_fuser=fuse_routed,
+    )
+    canonical_config("bf16", **options)
+    with pytest.raises(ValueError, match="use_grouped_gemm_for_shared_expert"):
+        canonical_config("bf16", use_grouped_gemm_for_shared_expert=True, **options)
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("interleave", [None, 32])
+def test_situ_basic_op_matches_megatron(interleave):
+    """Check the selected operator against the independent torch activation and both gradients."""
+    if not experts_module._te_supports_scaled_situ_glu():
+        pytest.skip("TE lacks ScaledSiTUGLU")
+    config = canonical_config("bf16", moe_mlp_glu_interleave_size=interleave, situ_scales=(3, 19))
+    activation = TEGroupedMLP._make_scaled_activation(SimpleNamespace(config=config))
+    rng = torch.Generator(device="cuda").manual_seed(123)
+    x = torch.randn(17, 192, device="cuda", generator=rng).mul_(6).requires_grad_()
+    probs = torch.rand(17, device="cuda", generator=rng, requires_grad=True)
+    actual = activation(x, probs)
+    ordered = TEGroupedMLP._remove_glu_interleaving(x, interleave) if interleave else x
+    expected = situ_glu(ordered, 3.0, 19.0) * probs[:, None]
+    dy = torch.randn(expected.shape, device="cuda", generator=rng)
+    grads = torch.autograd.grad(actual, (x, probs), dy)
+    ref_grads = torch.autograd.grad(expected, (x, probs), dy)
+    torch.testing.assert_close((actual, *grads), (expected, *ref_grads), rtol=1e-5, atol=1e-5)
 
 
 def test_make_fused_ops_uses_scaled_srelu_for_weighted_squared_relu(monkeypatch):

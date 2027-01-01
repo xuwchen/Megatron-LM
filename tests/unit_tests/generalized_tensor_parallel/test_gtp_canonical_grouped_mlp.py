@@ -8,7 +8,6 @@ GTP's local main_grad. BF16 additionally has an independent torch GEMM reference
 """
 
 import copy
-from dataclasses import replace
 
 import pytest
 import torch
@@ -45,6 +44,7 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.moe.experts import _te_supports_scaled_situ_glu
 from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _requires_multi_gpu,
@@ -61,6 +61,7 @@ from tests.unit_tests.grouped_mlp_test_utils import (  # noqa: F401
     canonical_config,
     canonical_experts,
     canonical_recipe,
+    require_canonical_situglu,
     requires_canonical_glu_hardware,
     traced_canonical_glu,
 )
@@ -69,28 +70,21 @@ pytestmark = [pytest.mark.internal, pytest.mark.launch_on_gb200, requires_canoni
 
 
 @pytest.mark.parametrize(
-    "precision,native_params,empty_rank",
+    "precision,native_params,empty_rank,mode",
     [
-        ("bf16", False, False),
-        ("mxfp8", False, False),
-        ("nvfp4", False, False),
-        ("mxfp8", True, False),
-        ("nvfp4", False, True),
-    ],
-    ids=[
-        "bf16",
-        "mxfp8-bf16-shards",
-        "nvfp4-bf16-shards",
-        "mxfp8-native-shards",
-        "nvfp4-empty-rank",
+        pytest.param("bf16", False, False, "swiglu", id="bf16"),
+        pytest.param("mxfp8", False, False, "swiglu", id="mxfp8-bf16-shards"),
+        pytest.param("nvfp4", False, False, "swiglu", id="nvfp4-bf16-shards"),
+        pytest.param("mxfp8", True, False, "swiglu", id="mxfp8-native-shards"),
+        pytest.param("nvfp4", False, True, "swiglu", id="nvfp4-empty-rank"),
+        pytest.param("mxfp8", False, False, "situglu", id="mxfp8-situglu-egtp4"),
+        pytest.param("mxfp8", True, False, "situglu-basic", id="mxfp8-situglu-fallback-egtp4"),
     ],
 )
 def test_canonical_grouped_mlp_gtp_numerics(
-    monkeypatch, grouped_mlp_fusions, traced_canonical_glu, precision, native_params, empty_rank
+    monkeypatch, grouped_mlp_fusions, request, precision, native_params, empty_rank, mode
 ):
-    """EGTP2 discrete weights: accumulated wgrad, scale-sensitive SGD, and local reload."""
-    if not HAVE_GTP:
-        pytest.skip("GTP requires TransformerEngine >= 2.19")
+    """Discrete EGTP weights: accumulated wgrad, scale-sensitive SGD, and local reload."""
     _requires_multi_gpu(4)
     if dist.get_world_size() != 4:
         pytest.skip("requires torchrun --nproc-per-node=4")
@@ -98,11 +92,26 @@ def test_canonical_grouped_mlp_gtp_numerics(
         _requires_mxfp8()
     if precision == "nvfp4":
         _requires_nvfp4()
+    fused_situ = mode == "situglu"
+    fallback = mode == "situglu-basic"
+    scales = (3.0, 19.0) if fused_situ or fallback else None
+    egtp_size = 4 if scales is not None else 2
+    if fallback:
+        if not _te_supports_scaled_situ_glu():
+            pytest.skip("TE lacks a compatible ScaledSiTUGLU")
+        # Emulate a frontend without canonical GLU support. Keep all numerical ops real.
+        check = "_cudnn_frontend_supports_gate_then_up"
+        monkeypatch.setattr(grouped_mlp_fusions, check, lambda *args, **kw: False, raising=False)
+        calls = []
+    else:
+        calls = request.getfixturevalue("traced_canonical_glu")
+        if fused_situ:
+            require_canonical_situglu(precision)
     monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
     monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
     saved_gtp_config = vars(GTP_CONFIG).copy()
     parallel_state.destroy_model_parallel()
-    parallel_state.initialize_model_parallel(expert_gtp_remat_size=2)
+    parallel_state.initialize_model_parallel(expert_gtp_remat_size=egtp_size)
     try:
         configure_gtp_remat_from_recipe(
             fp4=precision == "nvfp4", fp8=precision == "mxfp8", fp8_recipe="mxfp8"
@@ -111,7 +120,14 @@ def test_canonical_grouped_mlp_gtp_numerics(
         groups = ProcessGroupCollection.use_mpu_process_groups()
         group = groups.expt_gtp_remat
         recipe = canonical_recipe(precision)
-        config = replace(canonical_config(precision, egtp_size=2), fp8_param=native_params)
+        assert group.size() == egtp_size
+
+        def local_shard(tensor):
+            return tensor.chunk(egtp_size, dim=0)[group.rank()]
+
+        config = canonical_config(
+            precision, egtp_size=egtp_size, fp8_param=native_params, situ_scales=scales
+        )
         with te.quantized_model_init(enabled=native_params, recipe=recipe):
             experts = canonical_experts(config, groups)
         parameters = dict(experts.named_parameters())
@@ -137,11 +153,12 @@ def test_canonical_grouped_mlp_gtp_numerics(
                     accumulate_into_main_grad=True,
                 )
             reference_linears.append(linear)
-        reference = te.ops.Sequential(
-            reference_linears[0],
-            te.ops.ScaledSwiGLU(glu_interleave_size=None),
-            reference_linears[1],
+        activation = (
+            te.ops.ScaledSiTUGLU(beta1=scales[0], beta2=scales[1])
+            if scales is not None
+            else te.ops.ScaledSwiGLU(glu_interleave_size=None)
         )
+        reference = te.ops.Sequential(reference_linears[0], activation, reference_linears[1])
         reference_parameters = {}
         full_masters, local_masters = {}, {}
         for name, param in parameters.items():
@@ -150,17 +167,16 @@ def test_canonical_grouped_mlp_gtp_numerics(
             full = (torch.randn(ref_param.shape, device="cuda", generator=generator) / 16).to(
                 torch.bfloat16
             )
+            local_weight = local_shard(full)
             with torch.no_grad(), gtp_native_fp8_load_context(experts):
-                param.copy_(full.chunk(2, dim=0)[group.rank()])
+                param.copy_(local_weight)
                 ref_param.copy_(full)
             for weight in (param, ref_param):
                 weight.main_grad = torch.zeros(weight.shape, device="cuda", dtype=torch.float32)
                 weight.grad_added_to_main_grad = False
             reference_parameters[name] = ref_param
             full_masters[name] = torch.nn.Parameter(full.float())
-            local_masters[name] = torch.nn.Parameter(
-                full.chunk(2, dim=0)[group.rank()].float().clone()
-            )
+            local_masters[name] = torch.nn.Parameter(local_weight.float())
         classify_gtp_remat_chains(experts)
         actual_optimizer = torch.optim.SGD(
             local_masters.values(), lr=0.01, momentum=0.9, foreach=False
@@ -171,7 +187,6 @@ def test_canonical_grouped_mlp_gtp_numerics(
         splits = (0, 0, 0) if empty_rank and group.rank() == 0 else (256, 0, 512)
         total_tokens = sum(splits)
         split_tensor = torch.tensor(splits, device="cuda", dtype=torch.int64)
-        recipe = canonical_recipe(precision)
         for step in range(2):
             expected_accumulated_grads = {
                 name: torch.zeros_like(weight.main_grad)
@@ -223,10 +238,18 @@ def test_canonical_grouped_mlp_gtp_numerics(
                         msg=f"step={step} microbatch={microbatch} weight={name}",
                     )
                 with te.autocast(enabled=recipe is not None, recipe=recipe):
+                    before_fwd = len(calls)
                     output, bias = experts(inputs, split_tensor, probs)
+                    if fused_situ:
+                        assert ("fwd", "gate_then_up", True) in calls[before_fwd:]
                     expected = reference(ref_inputs, split_tensor, ref_probs, split_tensor)
                 assert bias is None
-                assert_canonical_fused(experts, precision)
+                if fallback:
+                    ops = experts._fused_ops[0]._module_groups[0]._forward_ops
+                    linear = te.ops.GroupedLinear
+                    assert [type(op) for op, _ in ops] == [linear, te.ops.ScaledSiTUGLU, linear]
+                else:
+                    assert_canonical_fused(experts, precision, situglu=fused_situ)
                 torch.testing.assert_close(
                     output,
                     expected,
@@ -234,7 +257,10 @@ def test_canonical_grouped_mlp_gtp_numerics(
                     atol=0,
                     msg=f"step={step} microbatch={microbatch} forward-before-backward",
                 )
+                before_bwd = len(calls)
                 output.backward(dy)
+                if fused_situ:
+                    assert ("bwd", "gate_then_up", True) in calls[before_bwd:]
                 expected.backward(dy)
                 wait_for_gtp_grad_reduction_on_current_stream()
                 torch.testing.assert_close(
@@ -265,11 +291,20 @@ def test_canonical_grouped_mlp_gtp_numerics(
                 for name, weight in reference_parameters.items():
                     microbatch_grad = weight.main_grad.clone()
                     dist.all_reduce(microbatch_grad, group=group)
-                    microbatch_grad.div_(2)
+                    microbatch_grad.div_(egtp_size)
+                    if egtp_size > 2:
+                        # Different FP32 reduction orders can round an SGD update to adjacent
+                        # BF16 values. Check against the all-reduce mean, then match GTP's
+                        # reduction order for the next step's exact weight comparison.
+                        shard = torch.empty_like(parameters[name].main_grad)
+                        dist.reduce_scatter_tensor(shard, weight.main_grad / egtp_size, group=group)
+                        mean_shard = local_shard(microbatch_grad)
+                        torch.testing.assert_close(shard, mean_shard, rtol=2e-5, atol=2e-5)
+                        dist.all_gather_into_tensor(microbatch_grad, shard, group=group)
                     expected_accumulated_grads[name].add_(microbatch_grad)
             for name, param in parameters.items():
                 expected_grad = expected_accumulated_grads[name]
-                shard_grad = expected_grad.chunk(2, dim=0)[group.rank()]
+                shard_grad = local_shard(expected_grad)
                 torch.testing.assert_close(param.main_grad, shard_grad, rtol=2e-5, atol=2e-5)
                 assert param.grad_added_to_main_grad
                 local_masters[name].grad = param.main_grad.clone()
@@ -278,7 +313,7 @@ def test_canonical_grouped_mlp_gtp_numerics(
             expected_optimizer.step()
             with torch.no_grad(), gtp_native_fp8_load_context(experts):
                 for name, param in parameters.items():
-                    expected_shard = full_masters[name].chunk(2, dim=0)[group.rank()]
+                    expected_shard = local_shard(full_masters[name])
                     torch.testing.assert_close(
                         local_masters[name], expected_shard, rtol=2e-5, atol=2e-6
                     )
@@ -314,10 +349,8 @@ def test_canonical_grouped_mlp_gtp_numerics(
                 for name, param in parameters.items():
                     restored = dequantize_gtp_native_fp8(param) if native_params else param
                     torch.testing.assert_close(restored, snapshots[name], rtol=0, atol=0)
-        assert {call[0] for call in traced_canonical_glu} == {"fwd", "bwd"}
-        assert all(
-            layout == "gate_then_up" and discrete for _, layout, discrete in traced_canonical_glu
-        )
+        if not fallback:
+            assert set(calls) == {("fwd", "gate_then_up", True), ("bwd", "gate_then_up", True)}
     finally:
         for key, value in saved_gtp_config.items():
             setattr(GTP_CONFIG, key, value)

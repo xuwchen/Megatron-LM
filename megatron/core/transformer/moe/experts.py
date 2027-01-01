@@ -138,13 +138,23 @@ def _te_supports_scaled_tanh_srelu() -> bool:
     return "tanh_clamp_scale" in inspect.signature(ScaledTanhSReLU).parameters
 
 
+def _te_supports_scaled_situ_glu() -> bool:
+    """Check the actual operator signature, including on development TE builds."""
+    op = getattr(te.pytorch.ops, "ScaledSiTUGLU", None) if HAVE_TE else None
+    return op is not None and {"beta1", "beta2", "glu_interleave_size"}.issubset(
+        inspect.signature(op).parameters
+    )
+
+
 def _require_te_tanh_clamp_support(config) -> None:
     """Raise an actionable error if the op fuser is asked to clamp and the installed TE cannot."""
     if config.activation_func_tanh_clamp_scale is None:
         return
     if config.gated_linear_unit:
-        if not hasattr(te.pytorch.ops, "ScaledSiTUGLU"):
-            raise RuntimeError("SiTU-GLU requires Transformer Engine with ops.ScaledSiTUGLU")
+        if not _te_supports_scaled_situ_glu():
+            raise RuntimeError(
+                "SiTU-GLU requires TE ops.ScaledSiTUGLU(beta1, beta2, glu_interleave_size)"
+            )
         return
     if _te_supports_scaled_tanh_srelu():
         return
@@ -373,11 +383,9 @@ class TEGroupedMLP(MegatronModule):
         # precision context, and TE selects either a joint fusion or its basic operations.
         self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
         # Fused implementation with Transformer Engine op fuser API
-        if self.config.use_transformer_engine_op_fuser:
+        if self._with_fused_impl and not self._is_fused_impl_supported():
             _require_te_tanh_clamp_support(self.config)
-            assert (
-                self._is_fused_impl_supported()
-            ), "Fused GroupedMLP is not supported for this configuration."
+            raise ValueError("Fused GroupedMLP is not supported for this configuration.")
 
         # Fine-grained activation offloading. "fused_group_mlp" and "expert_fc1" + "moe_act"
         # describe the same thing for the two GroupedMLP paths: the fused TE op-fuser path
@@ -632,11 +640,7 @@ class TEGroupedMLP(MegatronModule):
             return False
         if self.config.activation_func_tanh_clamp_scale is not None:
             if use_glu_fusion:
-                # Only the TE MoE backend validates both SiTU branches and the
-                # separate shared expert. Keep the native fuser's existing scope.
-                return self.config.moe_megakernel_backend == "te" and hasattr(
-                    te.pytorch.ops, "ScaledSiTUGLU"
-                )
+                return _te_supports_scaled_situ_glu()
             return _te_supports_scaled_tanh_srelu()
         if self.config.activation_func == F.silu:
             if self.config.activation_func_clamp_value is not None:

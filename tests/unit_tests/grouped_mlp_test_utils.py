@@ -3,6 +3,7 @@
 """Shared numerical references, configuration and dispatch tracing for grouped MLP tests."""
 
 import functools
+import inspect
 
 import pytest
 import torch
@@ -46,7 +47,7 @@ def canonical_recipe(precision):
     return None
 
 
-def canonical_config(precision, *, egtp_size=1, **overrides):
+def canonical_config(precision, *, egtp_size=1, situ_scales=None, **overrides):
     settings = dict(
         num_layers=1,
         hidden_size=256,
@@ -74,6 +75,9 @@ def canonical_config(precision, *, egtp_size=1, **overrides):
         fp4="e2m1" if precision == "nvfp4" else None,
         fp4_recipe="nvfp4",
     )
+    if situ_scales is not None:
+        settings["activation_func_tanh_clamp_scale"] = situ_scales[0]
+        settings["activation_func_tanh_clamp_scale_linear"] = situ_scales[1]
     settings.update(overrides)
     return TransformerConfig(**settings)
 
@@ -87,13 +91,24 @@ def canonical_experts(config, groups):
     )
 
 
-def assert_canonical_fused(experts, precision):
+def require_canonical_situglu(precision):
+    """Check the extra SiTU capability after the common canonical GLU check."""
+    supports = te.ops.fused.grouped_mlp._cudnn_frontend_supports_gate_then_up
+    if "situglu" not in inspect.signature(supports).parameters or not supports(
+        precision, situglu=True
+    ):
+        pytest.skip("Installed TE/cuDNN lacks canonical SiTU-GLU support.")
+
+
+def assert_canonical_fused(experts, precision, *, situglu=False):
     (ops,) = experts._fused_ops
     forward_ops = ops._module_groups[0]._forward_ops
     expected_type = canonical_fused_type(precision)
     assert len(forward_ops) == 1
     assert isinstance(forward_ops[0][0], expected_type), "canonical fusion silently fell back"
     assert forward_ops[0][0]._gate_then_up
+    if situglu:
+        assert forward_ops[0][0]._pass_situglu_params
 
 
 @pytest.fixture

@@ -2231,6 +2231,32 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
+    def _validate_situ_glu(self) -> None:
+        """Validate SiTU-GLU for both native and TE MoE execution."""
+        if self.activation_func != F.silu:
+            raise ValueError(
+                "activation_func_tanh_clamp_scale with a gated activation requires silu."
+            )
+        # Grouped shared experts run plain SwiGLU independently of routed expert fusion.
+        if (
+            self.moe_shared_expert_intermediate_size is not None
+            and self.use_grouped_gemm_for_shared_expert
+        ):
+            raise ValueError("Disable use_grouped_gemm_for_shared_expert for SiTU-GLU")
+        if not (
+            self.num_moe_experts
+            and self.moe_grouped_gemm
+            and (self.use_transformer_engine_op_fuser or self.moe_megakernel_backend == "te")
+        ):
+            return
+        if self.activation_func_tanh_clamp_scale_linear is None:
+            raise ValueError("ScaledSiTUGLU requires activation_func_tanh_clamp_scale_linear")
+        if self.glu_linear_offset != 0:
+            raise ValueError("ScaledSiTUGLU requires glu_linear_offset=0")
+        modules = self.recompute_modules or []
+        if self.recompute_granularity == "selective" and "moe_act" in modules:
+            raise ValueError("ScaledSiTUGLU requires 'moe' instead of 'moe_act' recomputation")
+
     def _validate_te_fused_moe_op(self) -> None:
         """Validate the NCCL EP plus TE grouped-MLP execution contract."""
         # Import locally because moe_utils also imports TransformerConfig.
@@ -2260,33 +2286,13 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("The TE MoE backend requires a silu or quick_gelu gate")
             if self.activation_func == F.silu and self.glu_linear_offset != 0:
                 raise ValueError("TE MoE SwiGLU and SiTU-GLU require glu_linear_offset=0")
-            if (
-                self.activation_func_tanh_clamp_scale is not None
-                and self.activation_func_tanh_clamp_scale_linear is None
-            ):
-                raise ValueError(
-                    "TE MoE SiTU-GLU requires activation_func_tanh_clamp_scale_linear "
-                    "because ScaledSiTUGLU always clamps both branches"
-                )
-            if (
-                self.activation_func_tanh_clamp_scale is not None
-                and self.moe_shared_expert_intermediate_size is not None
-                and self.use_grouped_gemm_for_shared_expert
-            ):
-                # The separate grouped shared expert would silently run plain SwiGLU.
-                raise ValueError("Disable use_grouped_gemm_for_shared_expert for SiTU-GLU")
         elif self.activation_func != squared_relu:
             raise ValueError("The TE MoE backend requires squared_relu for non-gated experts")
         elif self.activation_func_clamp_value is not None or self.glu_linear_offset != 0:
             raise ValueError("TE MoE squared_relu does not support hard clamping or a GLU offset")
-        for name in (
-            "activation_func_clamp_value",
-            "activation_func_tanh_clamp_scale",
-            "activation_func_tanh_clamp_scale_linear",
-        ):
-            scale = getattr(self, name)
-            if scale is not None and (not math.isfinite(scale) or scale <= 0):
-                raise ValueError(f"TE MoE requires a finite positive {name}")
+        clamp = self.activation_func_clamp_value
+        if clamp is not None and not 0 < clamp < math.inf:
+            raise ValueError("TE MoE requires a finite positive activation_func_clamp_value")
         if not math.isfinite(self.glu_linear_offset):
             raise ValueError("TE MoE requires a finite glu_linear_offset")
         unsupported = (
@@ -4673,9 +4679,9 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.activation_func_tanh_clamp_scale is not None:
-            if self.activation_func_tanh_clamp_scale <= 0.0:
+            if not 0.0 < self.activation_func_tanh_clamp_scale < math.inf:
                 raise ValueError(
-                    "activation_func_tanh_clamp_scale must be positive, got "
+                    "activation_func_tanh_clamp_scale must be positive and finite, got "
                     f"{self.activation_func_tanh_clamp_scale}."
                 )
             if self.use_te_activation_func:
@@ -4683,11 +4689,8 @@ class TransformerConfig(ModelParallelConfig):
                     "activation_func_tanh_clamp_scale is not supported with "
                     "use_te_activation_func, since the TE activation modules cannot clamp."
                 )
-            if self.gated_linear_unit and self.activation_func != F.silu:
-                raise ValueError(
-                    "activation_func_tanh_clamp_scale with a gated activation is implemented as "
-                    "SiTU-GLU, which replaces the swish gate, so it requires silu."
-                )
+            if self.gated_linear_unit:
+                self._validate_situ_glu()
             if self.bias_activation_fusion and not (
                 self.activation_func == F.silu and self.gated_linear_unit
             ):
@@ -4703,9 +4706,9 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.activation_func_tanh_clamp_scale_linear is not None:
-            if self.activation_func_tanh_clamp_scale_linear <= 0.0:
+            if not 0.0 < self.activation_func_tanh_clamp_scale_linear < math.inf:
                 raise ValueError(
-                    "activation_func_tanh_clamp_scale_linear must be positive, got "
+                    "activation_func_tanh_clamp_scale_linear must be positive and finite, got "
                     f"{self.activation_func_tanh_clamp_scale_linear}."
                 )
             if self.activation_func_tanh_clamp_scale is None:
